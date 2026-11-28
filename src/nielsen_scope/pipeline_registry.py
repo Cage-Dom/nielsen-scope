@@ -7,12 +7,15 @@ from kedro.pipeline import Pipeline
 # Pipelines that delete data. A bare `kedro run` must never include them, so they
 # run only when named: `kedro run --pipelines=ingestion`.
 DESTRUCTIVE_PIPELINES = {"ingestion"}
+# Aggregates for kedro-viz only. viz_all holds every pipeline, ingestion included.
+DOCS_ONLY_PIPELINES = {"viz_all"}
+NOT_IN_DEFAULT = DESTRUCTIVE_PIPELINES | DOCS_ONLY_PIPELINES
 
 
 def default_pipeline(pipelines: dict[str, Pipeline]) -> Pipeline:
-    """Every pipeline except the destructive ones."""
+    """Every pipeline except the destructive and docs-only ones."""
     return sum(
-        (pipe for name, pipe in pipelines.items() if name not in DESTRUCTIVE_PIPELINES),
+        (pipe for name, pipe in pipelines.items() if name not in NOT_IN_DEFAULT),
         start=Pipeline([]),
     )
 

@@ -1,6 +1,12 @@
 import yaml
+from kedro.pipeline import Pipeline
 
-from nielsen_scope.pipeline_registry import DESTRUCTIVE_PIPELINES, default_pipeline
+from nielsen_scope.pipeline_registry import (
+    DESTRUCTIVE_PIPELINES,
+    DOCS_ONLY_PIPELINES,
+    default_pipeline,
+)
+
 from nielsen_scope.pipelines.feature_engineering.pipeline import (
     create_pipeline as feature_engineering_pipeline,
 )
@@ -96,3 +102,14 @@ def test_load_grid_follows_kedro_env(tmp_path, monkeypatch):
     monkeypatch.chdir(project)
     monkeypatch.setenv("KEDRO_ENV", "ci")
     assert load_grid()["isbns"] == ["9780000000003"]
+
+
+def test_default_pipeline_leaves_out_viz_all():
+    """register_pipelines sums every pipeline into viz_all before building the
+    default; the default must not pull ingestion back in through that name."""
+    pipelines = _pipelines()
+    pipelines["viz_all"] = sum(pipelines.values(), start=Pipeline([]))
+    names = _names(default_pipeline(pipelines))
+    assert "viz_all" in DOCS_ONLY_PIPELINES
+    assert "reload_tables_node" not in names
+    assert set(_names(pipelines["training"])) <= set(names)
