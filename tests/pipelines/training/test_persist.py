@@ -15,9 +15,11 @@ from nielsen_scope.db import current_run_id
 from nielsen_scope.pipelines.ingestion.nodes import reload_tables, truncate_tables
 from nielsen_scope.pipelines.training.persist import (
     build_forecast_rows,
+    build_future_rows,
     build_metric_rows,
     ensure_book_exists,
     replace_rows,
+    write_future_forecasts,
     write_results,
 )
 
@@ -582,3 +584,46 @@ def test_features_sql_week_of_year_starts_at_one_on_new_year(db):
     assert pd.Timestamp(first["end_date"]) == pd.Timestamp("2012-01-01")
     assert first["week_of_year"] == 1
     assert features["week_of_year"].between(1, 53).all()
+
+def _future_forecast() -> pd.DataFrame:
+    """32 future weeks starting 7 days after the last backtest week of _predictions."""
+    last = _predictions()["end_date"].max()
+    return pd.DataFrame(
+        {
+            "end_date": pd.date_range(last + pd.Timedelta(days=7), periods=HORIZON, freq="W"),
+            "y_pred": np.arange(HORIZON) + 0.5,
+            "lo_95": np.nan,
+            "hi_95": np.nan,
+        }
+    )
+
+
+def _count_future(engine) -> int:
+    with engine.connect() as conn:
+        return conn.execute(
+            text(
+                "SELECT count(*) FROM forecasts "
+                "WHERE kind = 'future' AND y_true IS NULL AND fold IS NULL"
+            )
+        ).scalar_one()
+
+
+def test_future_and_backtest_rows_of_one_run_are_replaced_independently(db):
+    last = _predictions()["end_date"].max()
+    future_rows = build_future_rows(_future_forecast(), last, _params(), RUN_A)
+    _write_forecasts(db, RUN_A)
+    for _ in range(2):
+        with db.begin() as conn:
+            replace_rows(conn, "forecasts", future_rows)
+    _write_forecasts(db, RUN_A)
+    assert _count(db, "forecasts") == N_FORECAST_ROWS + HORIZON
+    assert _count_future(db) == HORIZON
+
+
+def test_write_future_forecasts_stores_the_32_weeks_for_a_known_isbn(db, monkeypatch):
+    _add_book(db)
+    _fake_run(monkeypatch)
+    monkeypatch.setenv("NIELSEN_DB_URL", _connection_string(db))
+    dates = _predictions()["end_date"]
+    assert write_future_forecasts(_future_forecast(), dates, _params()) == "future_written"
+    assert _count_future(db) == HORIZON

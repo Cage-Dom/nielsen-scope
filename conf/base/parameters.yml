@@ -93,3 +93,5 @@ training_grid:
     - "9781841461502"
     - "9781841462509"
   models: [naive, xgboost, catboost, crostonsba]
+
+  refit_models: [xgboost, catboost, autoarima, crostonsba]

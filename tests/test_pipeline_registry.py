@@ -4,9 +4,9 @@ from kedro.pipeline import Pipeline
 from nielsen_scope.pipeline_registry import (
     DESTRUCTIVE_PIPELINES,
     DOCS_ONLY_PIPELINES,
+    REGISTRY_PIPELINES,
     default_pipeline,
 )
-
 from nielsen_scope.pipelines.feature_engineering.pipeline import (
     create_pipeline as feature_engineering_pipeline,
 )
@@ -14,9 +14,14 @@ from nielsen_scope.pipelines.ingestion.pipeline import (
     create_pipeline as ingestion_pipeline,
 )
 from nielsen_scope.pipelines.training.pipeline import (
+    REFIT_NAMESPACE,
+    create_final_refit_pipeline,
+    instance_pipeline,
+    load_grid,
+)
+from nielsen_scope.pipelines.training.pipeline import (
     create_pipeline as training_pipeline,
 )
-from nielsen_scope.pipelines.training.pipeline import instance_pipeline, load_grid
 
 INSTANCE_NODES = [
     "bind_run_params_node",
@@ -112,4 +117,16 @@ def test_default_pipeline_leaves_out_viz_all():
     names = _names(default_pipeline(pipelines))
     assert "viz_all" in DOCS_ONLY_PIPELINES
     assert "reload_tables_node" not in names
+    assert set(_names(pipelines["training"])) <= set(names)
+
+
+def test_default_pipeline_leaves_out_viz_all_and_the_registry_pipeline():
+    """register_pipelines adds viz_all (which holds ingestion) before it builds the
+    default; the default must still hold no ingestion and no registration node."""
+    pipelines = _pipelines() | {"final_refit": create_final_refit_pipeline()}
+    pipelines["viz_all"] = sum(pipelines.values(), start=Pipeline([]))
+    names = _names(default_pipeline(pipelines))
+    assert "final_refit" in REGISTRY_PIPELINES
+    assert "reload_tables_node" not in names
+    assert not any(name.startswith(f"{REFIT_NAMESPACE}.") for name in names)
     assert set(_names(pipelines["training"])) <= set(names)

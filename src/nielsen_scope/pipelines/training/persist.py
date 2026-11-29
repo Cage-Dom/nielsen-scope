@@ -13,8 +13,10 @@ logger = logging.getLogger(__name__)
 
 DATA_VERSION = "nielsen_raw"
 KIND_BACKTEST = "backtest"
+KIND_FUTURE = "future"
+WEEK = pd.Timedelta(days=7)
 TABLE_KEYS = {
-    "forecasts": ["isbn", "model_type", "run_id"],
+    "forecasts": ["isbn", "model_type", "run_id", "kind"],
     "model_metrics": ["isbn", "model_type", "run_id"],
 }
 # cross_validate metrics dict key -> model_metrics.metric (fold NULL)
@@ -124,10 +126,10 @@ def ensure_book_exists(conn: Connection, isbn: str) -> None:
 
 
 def replace_rows(conn: Connection, table: str, rows: pd.DataFrame) -> None:
-    """Delete this (isbn, model_type, run_id)'s rows from table, then insert rows.
+    """Delete the rows matching this batch's TABLE_KEYS from table, then insert rows.
 
-    Same run_id twice leaves the same rows, a new run_id appends. Call inside one
-    transaction (engine.begin()) so a failed insert does not lose the old rows.
+    forecasts is also keyed by kind, so the backtest and the future rows of one run
+    are replaced independently.
     """
     key_cols = TABLE_KEYS[table]
     key = {col: rows[col].iloc[0] for col in key_cols}
@@ -164,3 +166,83 @@ def write_results(
         len(forecast_rows), len(metric_rows), isbn, params["model_type"],
     )
     return "results_written"
+
+
+def check_future_end_dates(
+    end_dates: pd.Series, last_train_end_date: pd.Timestamp, horizon: int
+) -> None:
+    """Raise unless end_dates are `horizon` consecutive weeks whose first is exactly
+    7 days after last_train_end_date.
+
+    WEEK is this module's own constant, not nodes.FUTURE_STEP, so a wrong step in the
+    forecaster fails here instead of being checked against itself. A raise, not an
+    assert, so `python -O` cannot strip it.
+    """
+    dates = pd.Series(pd.to_datetime(end_dates)).reset_index(drop=True)
+    if len(dates) != horizon:
+        raise ValueError(f"expected {horizon} future rows, got {len(dates)}")
+    last_train = pd.Timestamp(last_train_end_date)
+    expected_first = last_train + WEEK
+    if dates.iloc[0] != expected_first:
+        raise ValueError(
+            f"first future end_date {dates.iloc[0].date()} is not the last training "
+            f"end_date {last_train.date()} + 7 days ({expected_first.date()})"
+        )
+    if not (dates.diff().iloc[1:] == WEEK).all():
+        raise ValueError("future end_date values are not consecutive weeks")
+
+
+def build_future_rows(
+    future: pd.DataFrame,
+    last_train_end_date: pd.Timestamp,
+    params: dict,
+    run_id: str,
+) -> pd.DataFrame:
+    """Future rows for the forecasts table from refit_and_register's frame
+    (end_date, y_pred, lo_95, hi_95): kind 'future', fold and y_true NULL."""
+    future = future.reset_index(drop=True)
+    check_future_end_dates(
+        future["end_date"], last_train_end_date, params["cv"]["test_horizon"]
+    )
+    if not np.isfinite(future["y_pred"]).all():
+        raise ValueError("y_pred has NaN or infinite values")
+    n_rows = len(future)
+    return pd.DataFrame(
+        {
+            "isbn": str(params["isbn"]),
+            "model_type": params["model_type"],
+            "run_id": run_id,
+            "kind": KIND_FUTURE,
+            "fold": pd.array([pd.NA] * n_rows, dtype="Int16"),
+            "end_date": pd.to_datetime(future["end_date"]).dt.date,
+            "y_true": pd.array([pd.NA] * n_rows, dtype="Int64"),
+            "y_pred": future["y_pred"].astype(float),
+            "lo_95": future["lo_95"].astype(float),
+            "hi_95": future["hi_95"].astype(float),
+            "data_version": DATA_VERSION,
+        }
+    )
+
+
+def write_future_forecasts(future: pd.DataFrame, dates: pd.Series, params: dict) -> str:
+    """Kedro node: write one series' future rows under the active MLflow run.
+
+    The dates are checked first (check_future_end_dates): unless the first future
+    end_date is the last training end_date + 7 days, nothing is written.
+    """
+    run_id = current_run_id()
+    rows = build_future_rows(future, dates.max(), params, run_id)
+    isbn = rows["isbn"].iloc[0]
+    engine = create_engine(db_url())
+    try:
+        with engine.begin() as conn:
+            ensure_book_exists(conn, isbn)
+            replace_rows(conn, "forecasts", rows)
+    finally:
+        engine.dispose()
+    logger.info(
+        "write_future_forecasts: %d future rows for %s/%s, %s to %s",
+        len(rows), isbn, params["model_type"],
+        rows["end_date"].min(), rows["end_date"].max(),
+    )
+    return "future_written"

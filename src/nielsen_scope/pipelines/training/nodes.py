@@ -5,6 +5,7 @@ import mlflow
 import numpy as np
 import optuna
 import pandas as pd
+from mlflow.models.model import ModelInfo
 from sklearn.metrics import (
     mean_absolute_error,
     mean_absolute_percentage_error,
@@ -12,7 +13,15 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import TimeSeriesSplit
 
-from .models import NAIVE_LAG_COLUMN, get_interval_predictor, get_model
+from .models import (
+    INTERVAL_LEVEL,
+    NAIVE_LAG_COLUMN,
+    FittedStatsForecast,
+    get_interval_predictor,
+    get_model,
+)
+from .persist import check_future_end_dates
+from .pyfunc import log_statsforecast_model
 
 logger = logging.getLogger(__name__)
 
@@ -232,7 +241,7 @@ def cross_validate(  # noqa: PLR0915 — walk-forward CV reads clearer as one bl
 
 def objective(trial, params: dict, X: pd.DataFrame, y: pd.Series, model_type: str) -> float:
     """Optuna objective: sample xgboost hyperparams, score via cross_validate's
-    walk-forward MAE (lower is better)."""
+    walk-forward MAE."""
     if model_type != 'xgboost':
         raise NotImplementedError(f"Hyperparam tuning for {model_type} not implemented")
 
@@ -287,3 +296,144 @@ def optuna_hyperparam_tune_xgb(X: pd.DataFrame, y: pd.Series, params: dict) -> d
 
     return study.best_params
 
+
+FUTURE_STEP = pd.Timedelta(weeks=1)
+# Calendar parts exactly as sql/features.sql:28-31 computes them
+CALENDAR_FEATURES = {
+    "week_of_year": lambda d: (d.dayofyear - 1) // 7 + 1,
+    "month": lambda d: d.month,
+    "quarter": lambda d: d.quarter,
+    "year": lambda d: d.year,
+}
+# Static book metadata: the last training row's value carries forward
+STATIC_FEATURES = {"rrp"}
+# Model types that are refit and registered. Naive has no fit: never registered
+REGISTERED_MODEL_TYPES = ("xgboost", "catboost", "autoarima", "crostonsba")
+
+
+def future_end_dates(dates: pd.Series, horizon: int) -> pd.DatetimeIndex:
+    """The `horizon` week-ending dates after the last training week, FUTURE_STEP apart."""
+    last = pd.Timestamp(dates.iloc[-1])
+    return pd.DatetimeIndex(
+        [last + FUTURE_STEP * step for step in range(1, horizon + 1)]
+    )
+
+
+def build_future_features(
+    X: pd.DataFrame, y: pd.Series, end_dates: pd.DatetimeIndex
+) -> pd.DataFrame:
+    """Feature rows for the weeks in end_dates, with X's columns, order and dtypes.
+
+    *_lag_N reads y N weeks back, which is known history only while N >= the horizon
+    (the min_lag rule); calendar columns come from the date; static columns repeat
+    the last training row. Any other column raises: it has no known future value.
+    """
+    horizon = len(end_dates)
+    history = y.to_numpy(dtype=float)
+    columns = {}
+    for col in X.columns:
+        match = LAG_COLUMN.match(col)
+        if match:
+            lag = int(match.group(1))
+            if lag < horizon or lag > len(history):
+                raise ValueError(
+                    f"{col}: lag {lag} cannot fill a {horizon}-week horizon from "
+                    f"{len(history)} weeks of history"
+                )
+            start = len(history) - lag
+            columns[col] = history[start : start + horizon]
+        elif col in CALENDAR_FEATURES:
+            columns[col] = np.asarray(CALENDAR_FEATURES[col](end_dates))
+        elif col in STATIC_FEATURES:
+            columns[col] = np.full(horizon, X[col].iloc[-1])
+        else:
+            raise ValueError(f"no rule to build future values of feature {col!r}")
+    return pd.DataFrame(columns, columns=list(X.columns)).astype(X.dtypes.to_dict())
+
+
+def forecast_future(
+    model: object, X: pd.DataFrame, y: pd.Series, dates: pd.Series, params: dict
+) -> pd.DataFrame:
+    """Point forecast, and the 95% interval where the model has one, for the
+    cv.test_horizon weeks after the last training week. Returns end_date, y_pred,
+    lo_95, hi_95. The backtest horizon is reused so that min_lag >= cv.test_horizon
+    also guarantees the future lag features are known history."""
+    model_type = params["model_type"]
+    horizon = params["cv"]["test_horizon"]
+    end_dates = future_end_dates(dates, horizon)
+    X_future = build_future_features(X, y, end_dates)
+    _, predict = get_model(model_type)
+    interval_predict = get_interval_predictor(model_type)
+    y_pred = np.asarray(predict(model, X_future), dtype=float)
+    if interval_predict is None:
+        lower = upper = np.full(horizon, np.nan)
+    else:
+        lower, upper = interval_predict(model, X_future)
+    return pd.DataFrame(
+        {"end_date": end_dates, "y_pred": y_pred, "lo_95": lower, "hi_95": upper}
+    )
+
+
+def registered_model_name(model_type: str, isbn: str) -> str:
+    """nielsen_<model_type>_<isbn>. Raises for naive and any other unregistered type."""
+    if model_type not in REGISTERED_MODEL_TYPES:
+        raise ValueError(
+            f"{model_type!r} is not a registered model type {REGISTERED_MODEL_TYPES}: "
+            "naive has no fit and is never registered"
+        )
+    return f"nielsen_{model_type}_{isbn}"
+
+
+def _log_fitted_model(model: object, model_type: str, name: str) -> ModelInfo:
+    """Log a fitted model to the active MLflow run: the native flavour for the trees,
+    the T27 pyfunc wrapper for statsforecast, with the 95% interval only where the
+    backtest has one (models.INTERVALS)."""
+    if model_type == "xgboost":
+        return mlflow.xgboost.log_model(model, name=name)
+    if model_type == "catboost":
+        return mlflow.catboost.log_model(model, name=name)
+    has_interval = get_interval_predictor(model_type) is not None
+    return log_statsforecast_model(
+        model, name, level=INTERVAL_LEVEL if has_interval else None
+    )
+
+
+def refit_and_register(
+    X: pd.DataFrame, y: pd.Series, dates: pd.Series, params: dict
+) -> pd.DataFrame:
+    """Kedro node: fit params['model_type'] on the book's whole history, forecast the
+    next cv.test_horizon weeks, then log the model to the active MLflow run and
+    register it as nielsen_<model_type>_<isbn>. Every run adds a version (A-053);
+    no alias is set. Returns the forecast frame for write_future_forecasts.
+
+    The forecast dates are checked before registering, so a wrong offset fails
+    before any registry write; the writer checks them again before writing.
+    """
+    model_type = params["model_type"]
+    isbn = str(params["isbn"])
+    name = registered_model_name(model_type, isbn)
+    fit, _ = get_model(model_type)
+    model = fit(X, y, params["model_params"].get(model_type, {}))
+    future = forecast_future(model, X, y, dates, params)
+    check_future_end_dates(future["end_date"], dates.max(), params["cv"]["test_horizon"])
+
+    tags = {
+        "isbn": isbn,
+        "model_type": model_type,
+        "features": ",".join(X.columns),
+        "train_end_date": str(pd.Timestamp(dates.max()).date()),
+    }
+    if isinstance(model, FittedStatsForecast):
+        tags["fell_back"] = str(model.fell_back).lower()
+        if model.fell_back:
+            logger.warning(
+                "%s fell back to AutoETS; registered as %s with tag fell_back=true",
+                model_type, name,
+            )
+    info = _log_fitted_model(model, model_type, name)
+    version = mlflow.register_model(info.model_uri, name, tags=tags)
+    logger.info(
+        "refit_and_register: %s version %s, %d training rows to %s",
+        name, version.version, len(X), tags["train_end_date"],
+    )
+    return future
