@@ -4,8 +4,6 @@ from __future__ import annotations
 from kedro.framework.project import find_pipelines
 from kedro.pipeline import Pipeline
 
-from nielsen_scope.pipelines.training.pipeline import create_final_refit_pipeline
-
 # Pipelines that delete data. A bare `kedro run` must never include them, so they
 # run only when named: `kedro run --pipelines=ingestion`.
 DESTRUCTIVE_PIPELINES = {"ingestion"}
@@ -34,7 +32,6 @@ def register_pipelines() -> dict[str, Pipeline]:
         A mapping from pipeline names to ``Pipeline`` objects.
     """
     pipelines = find_pipelines(raise_errors=True)
-    pipelines["final_refit"] = create_final_refit_pipeline()
     pipelines["viz_all"] = sum(pipelines.values(), start=Pipeline([]))  # docs only: includes ingestion and registration, never `kedro run` it
     pipelines["__default__"] = default_pipeline(pipelines)
     return pipelines
